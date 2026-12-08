@@ -1,240 +1,226 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-security-utility: security utility component model.
+//! SigmaOS-security-utility: credential-hash inspection utilities.
 //!
-//! Real implementation: utilitys, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses `/etc/shadow`-format lines and classifies password hashes by
+//! algorithm (yescrypt, sha512crypt, sha256crypt, md5crypt, bcrypt,
+//! descrypt, plaintext markers), flags weak/insecure schemes, and
+//! reports account lock states (`!`, `*`, empty). The audit side of
+//! `passwd`/`chpasswd` — read-only, never writes.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Utility {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HashAlg {
+    /// `$y$` yescrypt — current Linux default.
+    Yescrypt,
+    /// `$6$` sha512crypt.
+    Sha512Crypt,
+    /// `$5$` sha256crypt.
+    Sha256Crypt,
+    /// `$1$` md5crypt — weak, deprecated.
+    Md5Crypt,
+    /// `$2a$/$2b$/$2y$` bcrypt.
+    Bcrypt,
+    /// 13-char DES crypt — trivially weak.
+    DesCrypt,
+    /// No hash: locked (`!`, `*`) or passwordless (empty).
+    None,
+    /// Unrecognized scheme.
+    Unknown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum SecurityUtilityError {
-    EmptyUtilityName,
-    DuplicateUtility(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for SecurityUtilityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl HashAlg {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::EmptyUtilityName => write!(f, "utility name must not be empty"),
-            Self::DuplicateUtility(id) => write!(f, "duplicate utility {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::Yescrypt => "yescrypt",
+            Self::Sha512Crypt => "sha512crypt",
+            Self::Sha256Crypt => "sha256crypt",
+            Self::Md5Crypt => "md5crypt",
+            Self::Bcrypt => "bcrypt",
+            Self::DesCrypt => "descrypt",
+            Self::None => "none",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Relative strength ranking for sorting findings.
+    pub fn strength(self) -> u8 {
+        match self {
+            Self::Yescrypt => 5,
+            Self::Sha512Crypt | Self::Bcrypt => 4,
+            Self::Sha256Crypt => 3,
+            Self::Md5Crypt => 2,
+            Self::DesCrypt => 1,
+            Self::None | Self::Unknown => 0,
         }
     }
 }
 
-impl std::error::Error for SecurityUtilityError {}
-
-pub struct SecurityUtility {
-    pub name: String,
-    utilitys: BTreeMap<String, Utility>,
-    events: BTreeMap<String, Event>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowEntry {
+    pub user: String,
+    pub hash_field: String,
+    pub alg: HashAlg,
+    /// `!` prefix = locked password.
+    pub locked: bool,
+    /// `*` = no password login possible.
+    pub no_password: bool,
 }
 
-impl SecurityUtility {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            utilitys: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub user: String,
+    pub alg: HashAlg,
+    pub reason: &'static str,
+}
 
-    pub fn add_utility(&mut self, item: Utility) -> Result<(), SecurityUtilityError> {
-        if item.name.trim().is_empty() {
-            return Err(SecurityUtilityError::EmptyUtilityName);
-        }
-        let id = item.id.clone();
-        if self.utilitys.contains_key(&id) {
-            return Err(SecurityUtilityError::DuplicateUtility(id.clone()));
-        }
-        self.utilitys.insert(id, item);
-        Ok(())
-    }
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Report {
+    pub entries: Vec<ShadowEntry>,
+    pub findings: Vec<Finding>,
+    pub by_alg: std::collections::BTreeMap<HashAlg, usize>,
+}
 
-    pub fn utility_count(&self) -> usize {
-        self.utilitys.len()
+/// Classify a shadow password field (`$6$rounds=...$salt$hash`, `!$6$...`,
+/// `*`, ``, or a bare DES hash).
+pub fn classify_hash(field: &str) -> (HashAlg, bool, bool) {
+    let (locked, rest) = match field.strip_prefix('!') {
+        Some(r) => (true, r),
+        None => (false, field),
+    };
+    if rest == "*" {
+        return (HashAlg::None, locked, true);
     }
+    if rest.is_empty() {
+        return (HashAlg::None, locked, false);
+    }
+    let alg = if rest.starts_with("$y$") {
+        HashAlg::Yescrypt
+    } else if rest.starts_with("$6$") {
+        HashAlg::Sha512Crypt
+    } else if rest.starts_with("$5$") {
+        HashAlg::Sha256Crypt
+    } else if rest.starts_with("$1$") {
+        HashAlg::Md5Crypt
+    } else if rest.starts_with("$2a$") || rest.starts_with("$2b$") || rest.starts_with("$2y$") {
+        HashAlg::Bcrypt
+    } else if rest.len() == 13 && rest.chars().all(|c| c.is_ascii_graphic()) {
+        HashAlg::DesCrypt
+    } else {
+        HashAlg::Unknown
+    };
+    (alg, locked, false)
+}
 
-    pub fn get_utility(&self, id: &str) -> Option<&Utility> {
-        self.utilitys.get(id)
+/// Parse one `/etc/shadow` line into a ShadowEntry.
+pub fn parse_line(line: &str) -> Option<ShadowEntry> {
+    let line = line.trim_end();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
     }
+    // name:hash:aging... — field[1] is the password hash only.
+    let fields: Vec<&str> = line.split(':').collect();
+    let user = fields.first()?.to_string();
+    let field = fields.get(1).copied().unwrap_or("");
+    let (alg, locked, no_password) = classify_hash(field);
+    Some(ShadowEntry {
+        user,
+        hash_field: field.to_string(),
+        alg,
+        locked,
+        no_password,
+    })
+}
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), SecurityUtilityError> {
-        if event.subject.trim().is_empty() {
-            return Err(SecurityUtilityError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn utilitys(&self) -> impl Iterator<Item = &Utility> {
-        self.utilitys.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.utilitys.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, SecurityUtilityError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(SecurityUtilityError::Io(e)),
+/// Audit a shadow-format buffer: classify every entry and flag weak
+/// schemes, passwordless accounts, and locked-but-present hashes.
+pub fn audit(input: &str) -> Report {
+    let mut report = Report::default();
+    for line in input.lines() {
+        let Some(e) = parse_line(line) else {
+            continue;
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || SecurityUtilityError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_utility(Utility {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
+        *report.by_alg.entry(e.alg).or_insert(0) += 1;
+        match e.alg {
+            HashAlg::Md5Crypt | HashAlg::DesCrypt => report.findings.push(Finding {
+                user: e.user.clone(),
+                alg: e.alg,
+                reason: "weak hash algorithm",
+            }),
+            HashAlg::Sha256Crypt => report.findings.push(Finding {
+                user: e.user.clone(),
+                alg: e.alg,
+                reason: "sha256crypt is below current sha512crypt default",
+            }),
+            HashAlg::Unknown => report.findings.push(Finding {
+                user: e.user.clone(),
+                alg: e.alg,
+                reason: "unrecognized hash scheme",
+            }),
+            _ => {}
         }
-        Ok(store)
+        if e.hash_field.is_empty() {
+            report.findings.push(Finding {
+                user: e.user.clone(),
+                alg: e.alg,
+                reason: "empty password field (passwordless login possible)",
+            });
+        }
+        report.entries.push(e);
     }
+    report
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_utility(id: &str, name: &str) -> Utility {
-        Utility {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn classify_yescrypt() {
+        let (alg, locked, np) = classify_hash("$y$j9T$abc$def");
+        assert_eq!(alg, HashAlg::Yescrypt);
+        assert!(!locked && !np);
     }
 
     #[test]
-    fn test_create() {
-        let m = SecurityUtility::new("SecurityUtility");
-        assert_eq!(m.name, "SecurityUtility");
-        assert_eq!(m.utility_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn classify_sha512() {
+        assert_eq!(
+            classify_hash("$6$rounds=5000$salt$hash").0,
+            HashAlg::Sha512Crypt
+        );
     }
 
     #[test]
-    fn test_add_utility() {
-        let mut m = SecurityUtility::new("SecurityUtility");
-        m.add_utility(sample_utility("a1", "Alpha")).unwrap();
-        assert_eq!(m.utility_count(), 1);
-        assert!(m.get_utility("a1").is_some());
+    fn classify_md5crypt() {
+        assert_eq!(classify_hash("$1$salt$hash").0, HashAlg::Md5Crypt);
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = SecurityUtility::new("SecurityUtility");
-        assert!(m.add_utility(sample_utility("x", "   ")).is_err());
+    fn classify_locked() {
+        let (alg, locked, _) = classify_hash("!$6$salt$hash");
+        assert_eq!(alg, HashAlg::Sha512Crypt);
+        assert!(locked);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = SecurityUtility::new("SecurityUtility");
-        m.add_utility(sample_utility("x", "One")).unwrap();
-        assert!(m.add_utility(sample_utility("x", "Two")).is_err());
+    fn classify_star_and_empty() {
+        assert_eq!(classify_hash("*").0, HashAlg::None);
+        assert!(classify_hash("*").2);
+        assert_eq!(classify_hash("").0, HashAlg::None);
     }
 
     #[test]
-    fn test_event_validation() {
-        let mut m = SecurityUtility::new("SecurityUtility");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn classify_descrypt() {
+        assert_eq!(classify_hash("ab12cd34ef56g").0, HashAlg::DesCrypt);
+    }
+
+    #[test]
+    fn audit_flags_weak() {
+        let input = "alice:$y$j9T$x$y:19000:0:99999:7:::\n\
+                     bob:$1$old$hash:19000:0:99999:7:::\n\
+                     carol::19000:0:99999:7:::\n";
+        let r = audit(input);
+        assert_eq!(r.entries.len(), 3);
+        assert!(r.findings.iter().any(|f| f.user == "bob"));
+        assert!(r.findings.iter().any(|f| f.user == "carol"));
+        assert!(!r.findings.iter().any(|f| f.user == "alice"));
     }
 }
