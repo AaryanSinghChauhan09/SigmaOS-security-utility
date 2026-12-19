@@ -1,6 +1,6 @@
 ---
 name: sigmaos-security-utility-maintenance
-description: Maintain SigmaOS-security-utility (system): Security utility component for SigmaOS
+description: "Maintain SigmaOS-security-utility (system): Security utility component for SigmaOS"
 ---
 
 # SigmaOS-security-utility Maintenance & Parity Skill
