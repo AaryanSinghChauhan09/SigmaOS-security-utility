@@ -1,6 +1,6 @@
 # SigmaOS-security-utility Component Wiki
 
-Security utility component for SigmaOS
+credential-hash inspection utilities
 
 ## Component contract
 
