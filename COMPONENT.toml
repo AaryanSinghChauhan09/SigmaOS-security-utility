@@ -3,7 +3,7 @@ name = "SigmaOS-security-utility"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Security utility component for SigmaOS"
+description = "credential-hash inspection utilities"
 upstream = []
 
 [contract]
