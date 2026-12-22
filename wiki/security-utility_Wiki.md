@@ -4,7 +4,7 @@ credential-hash inspection utilities
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-security-utility`
 - **Depends on:** SigmaOS-system
 - **Maturity:** Implemented
 - **Language:** rust
