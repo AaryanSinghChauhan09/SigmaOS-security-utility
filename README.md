@@ -1,6 +1,6 @@
 # SigmaOS-security-utility
 
-- **Description:** Security utility component for SigmaOS
+- **Description:** credential-hash inspection utilities
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~305 non-empty LOC
 - **Tests:** `tests/` present
